@@ -1,8 +1,8 @@
--- language: Luau, file: pipiska_hub_v5.lua, target: Roblox Mobile (Arceus X, Delta), Adopt Me
--- *Excludes buildings/Bakery/Coming Soon props and enforces small-object bounds so character never clips into walls*
+-- language: Luau, file: pipiska_hub_v6.lua, target: Roblox Mobile (Arceus X, Delta), Adopt Me
+-- *Auto-clicks Mistletoe Mimics prompt ("Yes"), avoids world-part spam/teleports, and moves to queue zone after farm pass*
 
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
@@ -34,23 +34,16 @@ local fireClick = type(fireclickdetector) == "function" and fireclickdetector or
 
 local State = {
 	CookieFarm = false,
-	AutoWinMistletoe = false,
-	AutoQueue = false,
+	AutoAcceptMistletoe = true,
+	TpAfterCookies = true,
+	FarmDone = false,
 	StepDelay = IsMobile and 0.25 or 0.18,
-	ScanInterval = 5.0,
 	Status = "Ready · " .. ExecName,
 	Cookies = 0,
-	Found = 0,
+	Accepted = 0,
 }
 
-local Cache = {
-	LastScan = 0,
-	Remotes = {},
-	Cookies = {},
-	Portals = {},
-}
-
-local function HasAny(text, list)
+local function ContainsAny(text, list)
 	local s = string.lower(text)
 	for i = 1, #list do
 		if string.find(s, list[i], 1, true) then
@@ -60,22 +53,49 @@ local function HasAny(text, list)
 	return false
 end
 
-local COOKIE_KW = { "gingerbread", "ginger", "cookie" }
-local BLOCKED_KW = {
-	"bakery", "coming", "soon", "shop", "house", "building", "door", "window", "roof",
-	"wall", "floor", "ground", "sky", "barrier", "hitbox", "zone", "lobby", "sign",
-	"board", "lamp", "light", "tree", "snow", "bridge", "race", "start", "pet", "toy", "egg"
-}
-local MISTLETOE_KW = { "mistletoe", "mimic" }
-
-local function GetBounds(inst)
-	if inst:IsA("BasePart") then
-		return inst.Size
-	elseif inst:IsA("Model") then
-		local ok, sz = pcall(function() return inst:GetExtentsSize() end)
-		if ok and sz then return sz end
+local function FireButton(btn)
+	if not btn or not btn.Parent then return false end
+	if type(firesignal) == "function" then
+		for _, sigName in ipairs({ "MouseButton1Click", "MouseButton1Down", "Activated" }) do
+			local sig = btn[sigName]
+			if sig then
+				local ok = pcall(firesignal, sig)
+				if ok then return true end
+			end
+		end
 	end
-	return Vector3.new(10, 10, 10)
+	if fireClick then
+		local ok = pcall(fireClick, btn)
+		if ok then return true end
+	end
+	return false
+end
+
+-- Поиск модального окна Mistletoe Mimics и нажатие "Yes"
+local function TryAcceptMistletoePrompt()
+	if not State.AutoAcceptMistletoe then return false end
+	for _, gui in ipairs(PlayerGui:GetDescendants()) do
+		if gui:IsA("TextLabel") and string.find(string.lower(gui.Text), "mistletoe mimics", 1, true) then
+			local root = gui.Parent
+			for _ = 1, 5 do
+				if not root then break end
+				for _, desc in ipairs(root:GetDescendants()) do
+					if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+						local label = desc:IsA("TextButton") and string.lower(desc.Text) or string.lower(desc.Name)
+						if label == "yes" or string.find(label, "yes", 1, true) or string.find(label, "accept", 1, true) or string.find(label, "teleport", 1, true) then
+							if FireButton(desc) then
+								State.Accepted += 1
+								State.Status = "Joined Mistletoe Mimics"
+								return true
+							end
+						end
+					end
+				end
+				root = root.Parent
+			end
+		end
+	end
+	return false
 end
 
 local function GetPivotCF(inst)
@@ -91,44 +111,24 @@ local function GetPivotCF(inst)
 	return nil
 end
 
-local function RefreshCache(force)
-	local now = os.clock()
-	if not force and (now - Cache.LastScan) < State.ScanInterval then
-		return
-	end
-	Cache.LastScan = now
-	table.clear(Cache.Remotes)
-	table.clear(Cache.Cookies)
-	table.clear(Cache.Portals)
-
-	for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-		if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-			if HasAny(obj.Name .. " " .. obj:GetFullName(), { "ginger", "cookie", "mistletoe", "mimic", "minigame" }) then
-				table.insert(Cache.Remotes, obj)
-			end
-		end
-	end
-
+-- Поиск зоны / круга мини-игры Mistletoe на текущей площадке
+local function FindMistletoeZone()
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
 	for _, inst in ipairs(Workspace:GetDescendants()) do
-		local fullName = inst.Name .. " " .. inst:GetFullName()
-		if (inst:IsA("BasePart") or inst:IsA("Model")) and not HasAny(fullName, BLOCKED_KW) then
-			if HasAny(inst.Name, COOKIE_KW) then
-				local sz = GetBounds(inst)
+		if (inst:IsA("BasePart") or inst:IsA("Model")) and inst ~= char then
+			local full = inst.Name .. " " .. inst:GetFullName()
+			if ContainsAny(full, { "mistletoe", "mimic" }) then
 				local cf = GetPivotCF(inst)
-				if cf and sz.X <= 6 and sz.Y <= 6 and sz.Z <= 6 and cf.Position.Magnitude < 2500 then
-					table.insert(Cache.Cookies, { obj = inst, cf = cf })
-				end
-			end
-
-			if HasAny(inst.Name, MISTLETOE_KW) then
-				local sz = GetBounds(inst)
-				local cf = GetPivotCF(inst)
-				if cf and sz.Magnitude <= 35 and cf.Position.Magnitude < 2500 then
-					table.insert(Cache.Portals, { obj = inst, cf = cf })
+				if cf and cf.Position.Magnitude < 3000 then
+					if not root or (cf.Position - root.Position).Magnitude < 900 then
+						return inst, cf
+					end
 				end
 			end
 		end
 	end
+	return nil, nil
 end
 
 local function SafeTP(cf)
@@ -136,50 +136,76 @@ local function SafeTP(cf)
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not hrp or not hum or hum.Health <= 0 or not cf then return false end
-
-	if hum.Sit then
-		hum.Sit = false
-	end
+	if hum.Sit then hum.Sit = false end
 	hrp.AssemblyLinearVelocity = Vector3.zero
 	hrp.AssemblyAngularVelocity = Vector3.zero
 	hrp.CFrame = CFrame.new(cf.Position + Vector3.new(0, 3, 0))
 	return true
 end
 
-local function TriggerNearby(obj)
+local function TriggerInteraction(obj)
 	if not obj or not obj.Parent then return end
 	if obj:IsA("ProximityPrompt") and firePrompt then
 		pcall(firePrompt, obj)
-		return
 	elseif obj:IsA("ClickDetector") and fireClick then
 		pcall(fireClick, obj)
-		return
 	end
-	for _, desc in ipairs(obj:GetDescendants()) do
-		if desc:IsA("ProximityPrompt") and firePrompt then
-			pcall(firePrompt, desc)
-		elseif desc:IsA("ClickDetector") and fireClick then
-			pcall(fireClick, desc)
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and firePrompt then
+			pcall(firePrompt, d)
+		elseif d:IsA("ClickDetector") and fireClick then
+			pcall(fireClick, d)
 		end
 	end
 end
 
-local function GetMistletoeTargets()
-	local list = {}
-	local myChar = LocalPlayer.Character
-	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-	if not myRoot then return list end
+-- Строгий поиск только мелких собираемых объектов с прямым триггером (без декора и мостов)
+local COOKIE_NAMES = { "gingerbread", "ginger", "cookie" }
+local FORBIDDEN_NAMES = {
+	"bakery", "coming", "soon", "river", "bridge", "shop", "house", "tree", "snow",
+	"wall", "floor", "ground", "sky", "barrier", "hitbox", "zone", "lobby", "sign",
+	"board", "race", "start", "toy", "pet", "egg", "decor", "prop", "foliage", "bush"
+}
+
+local function GetCollectableCookies()
+	local result = {}
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return result end
 
 	for _, inst in ipairs(Workspace:GetDescendants()) do
-		local fullName = inst.Name .. " " .. inst:GetFullName()
-		if inst:IsA("Model") and inst ~= myChar and not HasAny(fullName, BLOCKED_KW) and HasAny(inst.Name, MISTLETOE_KW) then
-			local cf = GetPivotCF(inst)
-			if cf and (cf.Position - myRoot.Position).Magnitude < 300 then
-				table.insert(list, { obj = inst, cf = cf })
+		if inst:IsA("BasePart") or inst:IsA("Model") then
+			local full = inst.Name .. " " .. inst:GetFullName()
+			if not ContainsAny(full, FORBIDDEN_NAMES) and ContainsAny(inst.Name, COOKIE_NAMES) then
+				local hasTrigger = false
+				for _, d in ipairs(inst:GetDescendants()) do
+					if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("TouchTransmitter") then
+						hasTrigger = true
+						break
+					end
+				end
+				if hasTrigger then
+					local sz = inst:IsA("BasePart") and inst.Size or inst:GetExtentsSize()
+					local cf = GetPivotCF(inst)
+					if cf and sz.X <= 4.5 and sz.Y <= 4.5 and sz.Z <= 4.5 and (cf.Position - root.Position).Magnitude < 450 then
+						table.insert(result, { obj = inst, cf = cf })
+					end
+				end
 			end
 		end
 	end
-	return list
+	return result
+end
+
+local function TeleportToMistletoe()
+	local zoneObj, zoneCF = FindMistletoeZone()
+	if zoneCF and SafeTP(zoneCF) then
+		TriggerInteraction(zoneObj)
+		State.Status = "TP -> Mistletoe zone"
+		return true
+	end
+	State.Status = "Waiting Mistletoe invite / zone"
+	return false
 end
 
 -- ===================== GUI ("pipiska hub") =====================
@@ -310,7 +336,7 @@ CounterLabel.Font = Enum.Font.GothamBold
 CounterLabel.TextSize = 11
 CounterLabel.TextXAlignment = Enum.TextXAlignment.Right
 CounterLabel.TextColor3 = Color3.fromRGB(255, 200, 110)
-CounterLabel.Text = "Cookies: 0 | Found: 0"
+CounterLabel.Text = "Cookies: 0 | Joins: 0"
 CounterLabel.Parent = StatsBar
 
 local Cards = Instance.new("Frame")
@@ -325,7 +351,7 @@ Grid.CellPadding = UDim2.fromOffset(10, 10)
 Grid.SortOrder = Enum.SortOrder.LayoutOrder
 Grid.Parent = Cards
 
-local function MakeCard(order, title, desc, cb)
+local function MakeCard(order, title, desc, initialOn, cb)
 	local card = Instance.new("Frame")
 	card.LayoutOrder = order
 	card.BackgroundColor3 = Color3.fromRGB(24, 24, 31)
@@ -334,7 +360,7 @@ local function MakeCard(order, title, desc, cb)
 	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
 
 	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(40, 40, 52)
+	stroke.Color = initialOn and Color3.fromRGB(46, 185, 115) or Color3.fromRGB(40, 40, 52)
 	stroke.Thickness = 1
 	stroke.Parent = card
 
@@ -365,15 +391,15 @@ local function MakeCard(order, title, desc, cb)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.fromOffset(48, 24)
 	btn.Position = UDim2.new(1, -58, 0, 10)
-	btn.BackgroundColor3 = Color3.fromRGB(55, 55, 70)
+	btn.BackgroundColor3 = initialOn and Color3.fromRGB(46, 185, 115) or Color3.fromRGB(55, 55, 70)
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 10
 	btn.TextColor3 = Color3.fromRGB(220, 220, 230)
-	btn.Text = "OFF"
+	btn.Text = initialOn and "ON" or "OFF"
 	btn.Parent = card
 	Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
 
-	local on = false
+	local on = initialOn
 	btn.MouseButton1Click:Connect(function()
 		on = not on
 		btn.Text = on and "ON" or "OFF"
@@ -385,32 +411,25 @@ local function MakeCard(order, title, desc, cb)
 	end)
 end
 
-MakeCard(1, "Cookie Autofarm", "Берёт только мелкие объекты <=6 студов и режет Bakery / Coming Soon.", function(v)
+MakeCard(1, "Cookie Autofarm", "Берёт только мелкие объекты с триггером без рек, мостов и декора.", false, function(v)
 	State.CookieFarm = v
+	State.FarmDone = false
 	State.Status = v and "Cookie farm ON" or "Idle"
 end)
 
-MakeCard(2, "Mistletoe Auto-Win", "Ищет объекты Mistletoe/Mimic в радиусе 300 студов без зданий.", function(v)
-	State.AutoWinMistletoe = v
-	State.Status = v and "Mistletoe ON" or "Idle"
+MakeCard(2, "Instant Invite Yes", "Автоматически жмёт Yes при окне приглашения Mistletoe Mimics.", true, function(v)
+	State.AutoAcceptMistletoe = v
+	State.Status = v and "Auto-accept ON" or "Auto-accept OFF"
 end)
 
-MakeCard(3, "TP Mistletoe Portal", "Один раз переносит к найденному объекту Mistletoe без зданий.", function(v)
-	State.AutoQueue = v
-	if v then
-		RefreshCache(true)
-		if #Cache.Portals > 0 and SafeTP(Cache.Portals[1].cf) then
-			TriggerNearby(Cache.Portals[1].obj)
-			State.Status = "TP -> " .. Cache.Portals[1].obj.Name
-		else
-			State.Status = "No Mistletoe portal found"
-		end
-	else
-		State.Status = "Idle"
+MakeCard(3, "TP After Cookies", "После сбора доступных пряников переносит к зоне/очереди Mistletoe.", true, function(v)
+	State.TpAfterCookies = v
+	if v and State.FarmDone then
+		TeleportToMistletoe()
 	end
 end)
 
-MakeCard(4, "Step Speed", "Плавный интервал шага без залёта внутрь текстур.", function(v)
+MakeCard(4, "Step Speed", "Темп перехода между доступными точками сбора.", false, function(v)
 	State.StepDelay = v and 0.16 or (IsMobile and 0.25 or 0.18)
 	State.Status = "Step: " .. tostring(State.StepDelay) .. "s"
 end)
@@ -425,65 +444,56 @@ end)
 
 CloseBtn.MouseButton1Click:Connect(function()
 	State.CookieFarm = false
-	State.AutoWinMistletoe = false
-	State.AutoQueue = false
+	State.AutoAcceptMistletoe = false
+	State.TpAfterCookies = false
 	ScreenGui:Destroy()
 end)
 
+-- Отслеживание окна приглашения Mistletoe Mimics
+task.spawn(function()
+	while ScreenGui.Parent do
+		if State.AutoAcceptMistletoe then
+			TryAcceptMistletoePrompt()
+		end
+		task.wait(0.2)
+	end
+end)
+
+-- Обновление счётчиков
 task.spawn(function()
 	while ScreenGui.Parent do
 		StatusLabel.Text = State.Status
-		CounterLabel.Text = string.format("Cookies: %d | Found: %d", State.Cookies, State.Found)
+		CounterLabel.Text = string.format("Cookies: %d | Joins: %d", State.Cookies, State.Accepted)
 		task.wait(0.3)
 	end
 end)
 
+-- Сбор только реальных триггерных объектов пряников и переход в Mistletoe по завершении
 task.spawn(function()
 	while ScreenGui.Parent do
 		if State.CookieFarm then
-			RefreshCache(false)
-			if #Cache.Cookies == 0 then
-				State.Status = "No small cookie parts found"
-				task.wait(1.0)
-			else
-				for _, item in ipairs(Cache.Cookies) do
+			local list = GetCollectableCookies()
+			if #list > 0 then
+				State.FarmDone = false
+				for _, item in ipairs(list) do
 					if not State.CookieFarm then break end
 					if item.obj and item.obj.Parent then
 						local cf = GetPivotCF(item.obj)
 						if cf and SafeTP(cf) then
-							TriggerNearby(item.obj)
+							TriggerInteraction(item.obj)
 							State.Cookies += 1
 						end
 					end
 					task.wait(State.StepDelay)
 				end
-			end
-		else
-			task.wait(0.35)
-		end
-	end
-end)
-
-task.spawn(function()
-	while ScreenGui.Parent do
-		if State.AutoWinMistletoe then
-			local targets = GetMistletoeTargets()
-			if #targets > 0 then
-				for _, t in ipairs(targets) do
-					if not State.AutoWinMistletoe then break end
-					if t.obj and t.obj.Parent then
-						local cf = GetPivotCF(t.obj)
-						if cf and SafeTP(cf) then
-							TriggerNearby(t.obj)
-							State.Found += 1
-						end
-					end
-					task.wait(State.StepDelay)
-				end
 			else
-				State.Status = "No Mistletoe targets nearby"
+				State.FarmDone = true
+				State.Status = "Cookies pass done"
+				if State.TpAfterCookies then
+					TeleportToMistletoe()
+				end
+				task.wait(1.0)
 			end
-			task.wait(0.5)
 		else
 			task.wait(0.35)
 		end
