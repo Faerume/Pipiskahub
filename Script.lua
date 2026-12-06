@@ -1,9 +1,8 @@
--- language: Luau, file: pipiska_hub_mobile.lua, target: Roblox Mobile (Arceus X, Delta), Adopt Me
--- *Single cached scan + executor detection cuts CPU/memory spikes and reduces per-tick overhead on mobile*
+-- language: Luau, file: pipiska_hub_v3.lua, target: Roblox Mobile (Arceus X, Delta), Adopt Me
+-- *Filters out oversized map props/decor in cookie farm and narrows Mistletoe targets/queue to minigame objects*
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
@@ -14,9 +13,8 @@ local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local OLD = PlayerGui:FindFirstChild("PipiskaHubGui")
 if OLD then OLD:Destroy() end
 
--- Определение мобильного экзекутора (Arceus X / Delta / др.)
 local function DetectExecutor()
-	local name = "Unknown"
+	local name = "Arceus X / Mobile"
 	if type(identifyexecutor) == "function" then
 		local ok, res = pcall(identifyexecutor)
 		if ok and type(res) == "string" and #res > 0 then name = res end
@@ -24,11 +22,10 @@ local function DetectExecutor()
 		local ok, res = pcall(getexecutorname)
 		if ok and type(res) == "string" and #res > 0 then name = res end
 	end
-	local lower = string.lower(name)
-	local isMobileExec = string.find(lower, "arceus", 1, true) ~= nil
-		or string.find(lower, "delta", 1, true) ~= nil
-		or UserInputService.TouchEnabled
-	return name, isMobileExec
+	local isMobile = UserInputService.TouchEnabled
+		or string.find(string.lower(name), "arceus", 1, true) ~= nil
+		or string.find(string.lower(name), "delta", 1, true) ~= nil
+	return name, isMobile
 end
 
 local ExecName, IsMobile = DetectExecutor()
@@ -39,23 +36,22 @@ local State = {
 	CookieFarm = false,
 	AutoWinMistletoe = false,
 	AutoQueue = false,
-	StepDelay = IsMobile and 0.18 or 0.14,
-	ScanInterval = 2.0,
-	Status = "Ready (" .. ExecName .. ")",
+	StepDelay = IsMobile and 0.16 or 0.12,
+	ScanInterval = 2.5,
+	Status = "Ready · " .. ExecName,
 	Cookies = 0,
 	Found = 0,
 }
 
--- Однократный кэш целей и реплик, обновляется раз в ScanInterval сек вместо каждого цикла
 local Cache = {
 	LastScan = 0,
 	Remotes = {},
 	Cookies = {},
-	QueueTriggers = {},
+	MistletoePortals = {},
 }
 
-local function HasAny(str, list)
-	local s = string.lower(str)
+local function ContainsAny(text, list)
+	local s = string.lower(text)
 	for i = 1, #list do
 		if string.find(s, list[i], 1, true) then
 			return true
@@ -64,9 +60,32 @@ local function HasAny(str, list)
 	return false
 end
 
-local REMOTE_KW = { "cookie", "ginger", "mistletoe", "minigame", "winter", "holiday", "collect", "claim", "queue" }
-local COOKIE_KW = { "cookie", "ginger", "gingerbread", "sweet", "token", "present", "mistletoe" }
-local HIDER_KW = { "hider", "mimic", "mistletoe", "elf", "snowman", "npc", "target", "hide", "spirit" }
+local COOKIE_KW = { "gingerbread", "ginger", "cookie", "sweet", "token" }
+local IGNORE_KW = { "house", "shop", "tree", "castle", "tunnel", "bridge", "wall", "floor", "ground", "sky", "barrier", "hitbox", "zone", "lobby", "sign", "board", "ticket", "bonus" }
+local MISTLETOE_KW = { "mistletoe", "mimic" }
+
+local function GetPartSize(inst)
+	if inst:IsA("BasePart") then
+		return inst.Size
+	elseif inst:IsA("Model") then
+		local ok, size = pcall(function() return inst:GetExtentsSize() end)
+		if ok and size then return size end
+	end
+	return Vector3.new(2, 2, 2)
+end
+
+local function IsSafeCollectible(inst)
+	local name = inst.Name
+	if ContainsAny(name, IGNORE_KW) then return false end
+	if not ContainsAny(name, COOKIE_KW) then return false end
+
+	-- Отсекаем огромные постройки/декорации, из-за которых персонажа уносит в космос
+	local size = GetPartSize(inst)
+	if size.Magnitude > 24 or size.Y > 14 then
+		return false
+	end
+	return true
+end
 
 local function RefreshCache(force)
 	local now = os.clock()
@@ -76,31 +95,34 @@ local function RefreshCache(force)
 	Cache.LastScan = now
 	table.clear(Cache.Remotes)
 	table.clear(Cache.Cookies)
-	table.clear(Cache.QueueTriggers)
+	table.clear(Cache.MistletoePortals)
 
 	for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-		if (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")) and HasAny(obj.Name .. " " .. obj:GetFullName(), REMOTE_KW) then
-			table.insert(Cache.Remotes, obj)
+		if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+			if ContainsAny(obj.Name .. " " .. obj:GetFullName(), { "ginger", "cookie", "mistletoe", "mimic", "minigame", "winter", "holiday" }) then
+				table.insert(Cache.Remotes, obj)
+			end
 		end
 	end
 
 	for _, inst in ipairs(Workspace:GetDescendants()) do
-		local full = inst:GetFullName()
-		if (inst:IsA("BasePart") or inst:IsA("Model") or inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector")) and HasAny(inst.Name, COOKIE_KW) then
-			local cf
-			if inst:IsA("BasePart") then cf = inst.CFrame
-			elseif inst:IsA("Model") then
-				local ok, p = pcall(function() return inst:GetPivot() end)
-				if ok then cf = p end
-			elseif inst.Parent and inst.Parent:IsA("BasePart") then
-				cf = inst.Parent.CFrame
+		if inst:IsA("BasePart") or inst:IsA("Model") then
+			if IsSafeCollectible(inst) then
+				local cf = inst:IsA("BasePart") and inst.CFrame or inst:GetPivot()
+				if cf and cf.Position.Magnitude < 6000 and math.abs(cf.Position.Y) < 600 then
+					table.insert(Cache.Cookies, { obj = inst, cf = cf })
+				end
 			end
-			if cf and cf.Position.Magnitude < 25000 then
-				table.insert(Cache.Cookies, { obj = inst, cf = cf })
+
+			-- Ищем входы/порталы/точки мини-игры Mistletoe
+			if ContainsAny(inst.Name, MISTLETOE_KW) then
+				local ok, cf = pcall(function()
+					return inst:IsA("BasePart") and inst.CFrame or inst:GetPivot()
+				end)
+				if ok and cf and cf.Position.Magnitude < 6000 and math.abs(cf.Position.Y) < 600 then
+					table.insert(Cache.MistletoePortals, { obj = inst, cf = cf })
+				end
 			end
-		end
-		if (inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector")) and HasAny(full, { "mistletoe", "minigame", "queue" }) then
-			table.insert(Cache.QueueTriggers, inst)
 		end
 	end
 end
@@ -108,59 +130,75 @@ end
 local function SafeFire(remote, ...)
 	if not remote then return end
 	pcall(function(...)
-		if remote:IsA("RemoteEvent") then remote:FireServer(...)
-		elseif remote:IsA("RemoteFunction") then remote:InvokeServer(...) end
+		if remote:IsA("RemoteEvent") then
+			remote:FireServer(...)
+		elseif remote:IsA("RemoteFunction") then
+			remote:InvokeServer(...)
+		end
 	end, ...)
 end
 
-local function MoveTo(cf)
+-- Аккуратный перенос без подброса и залипания в посадке
+local function SafeTeleport(cf)
 	local char = LocalPlayer.Character
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not hrp or not hum or hum.Health <= 0 then return false end
-	if hum.Sit then hum.Sit = false end
-	hrp.AssemblyLinearVelocity = Vector3.zero
-	hrp.AssemblyAngularVelocity = Vector3.zero
-	hrp.CFrame = cf + Vector3.new(0, 3, 0)
+
+	if hum.Sit then
+		hum.Sit = false
+		task.wait(0.05)
+	end
+	hum:ChangeState(Enum.HumanoidStateType.Running)
+
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+
+	hrp.CFrame = CFrame.new(cf.Position + Vector3.new(0, 2.5, 0))
 	return true
 end
 
-local function Interact(obj)
+local function InteractNear(obj)
 	if not obj then return end
 	if obj:IsA("ProximityPrompt") and firePrompt then
 		pcall(firePrompt, obj)
 	elseif obj:IsA("ClickDetector") and fireClick then
 		pcall(fireClick, obj)
-	elseif obj:IsA("Model") or obj:IsA("BasePart") then
+	elseif obj:IsA("Instance") then
 		for _, d in ipairs(obj:GetDescendants()) do
-			if d:IsA("ProximityPrompt") and firePrompt then pcall(firePrompt, d)
-			elseif d:IsA("ClickDetector") and fireClick then pcall(fireClick, d) end
+			if d:IsA("ProximityPrompt") and firePrompt then
+				pcall(firePrompt, d)
+			elseif d:IsA("ClickDetector") and fireClick then
+				pcall(fireClick, d)
+			end
 		end
 	end
 end
 
--- Лёгкий поиск целей Mistletoe: сначала игроки, затем только верхние модели/Humanoids
+-- Берём только цели, связанные с Mistletoe / Mimics, без случайных петов и далёких игроков
 local function GetMistletoeTargets()
 	local list = {}
 	local myChar = LocalPlayer.Character
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and plr.Character then
-			local root = plr.Character:FindFirstChild("HumanoidRootPart")
-			if root then
-				table.insert(list, { obj = plr.Character, cf = root.CFrame })
-			end
-		end
-	end
-	for _, inst in ipairs(Workspace:GetChildren()) do
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+
+	for _, inst in ipairs(Workspace:GetDescendants()) do
 		if inst:IsA("Model") and inst ~= myChar then
-			if HasAny(inst.Name, HIDER_KW) or inst:FindFirstChildOfClass("Humanoid") then
+			if ContainsAny(inst.Name, MISTLETOE_KW) then
 				local ok, p = pcall(function() return inst:GetPivot() end)
-				if ok and p and p.Position.Y > -50 and p.Position.Magnitude < 12000 then
-					table.insert(list, { obj = inst, cf = p })
+				if ok and p and p.Position.Magnitude < 6000 and math.abs(p.Position.Y) < 600 then
+					-- Пропускаем цели слишком далеко, если мы уже в зоне
+					if not myRoot or (p.Position - myRoot.Position).Magnitude < 1200 then
+						table.insert(list, { obj = inst, cf = p })
+					end
 				end
 			end
 		end
 	end
+
 	return list
 end
 
@@ -243,7 +281,6 @@ CloseBtn.Text = "X"
 CloseBtn.Parent = TopBar
 Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
 
--- Тач + мышь перетаскивание
 do
 	local dragging, dragStart, startPos
 	TopBar.InputBegan:Connect(function(inp)
@@ -368,23 +405,23 @@ local function MakeCard(order, title, desc, cb)
 	end)
 end
 
-MakeCard(1, "Cookie Autofarm", "Кэшированный сбор пряников/токенов и вызов реплик раз в цикл.", function(v)
+MakeCard(1, "Cookie Autofarm", "Собирает мелкие пряники/токены без прыжков по огромным декорациям.", function(v)
 	State.CookieFarm = v
 	State.Status = v and "Cookie farm ON" or "Idle"
 end)
 
-MakeCard(2, "Mistletoe Auto-Win", "Быстрый проход по хайдерам в Mistletoe Mimics до победы.", function(v)
+MakeCard(2, "Mistletoe Auto-Win", "Ищет цели Mistletoe/Mimics и подходит только к ним.", function(v)
 	State.AutoWinMistletoe = v
 	State.Status = v and "Mistletoe ON" or "Idle"
 end)
 
-MakeCard(3, "Auto Queue", "Авто-вход в Mistletoe между раундами через кэш триггеров.", function(v)
+MakeCard(3, "TP / Queue Mistletoe", "Телепортирует ко входу/зоне Mistletoe и пробует войти в мини-игру.", function(v)
 	State.AutoQueue = v
-	State.Status = v and "Auto queue ON" or "Idle"
+	State.Status = v and "TP Mistletoe ON" or "Idle"
 end)
 
-MakeCard(4, "Step Speed", "Переключает задержку между точками для стабильности на мобилке.", function(v)
-	State.StepDelay = v and 0.08 or (IsMobile and 0.18 or 0.14)
+MakeCard(4, "Step Speed", "Задержка между точками для плавной работы без вылета на мобиле.", function(v)
+	State.StepDelay = v and 0.09 or (IsMobile and 0.16 or 0.12)
 	State.Status = "Step: " .. tostring(State.StepDelay) .. "s"
 end)
 
@@ -403,7 +440,6 @@ CloseBtn.MouseButton1Click:Connect(function()
 	ScreenGui:Destroy()
 end)
 
--- Редкое обновление текста UI (раз в 0.25s вместо каждого Heartbeat)
 task.spawn(function()
 	while ScreenGui.Parent do
 		StatusLabel.Text = State.Status
@@ -412,71 +448,71 @@ task.spawn(function()
 	end
 end)
 
+-- Цикл фарма пряников без улёта в небо
 task.spawn(function()
 	while ScreenGui.Parent do
 		if State.CookieFarm then
 			RefreshCache(false)
-			if #Cache.Cookies > 0 then
-				for _, item in ipairs(Cache.Cookies) do
-					if not State.CookieFarm then break end
-					if MoveTo(item.cf) then
-						Interact(item.obj)
-						State.Cookies += 1
-					end
-					task.wait(State.StepDelay)
+			for _, item in ipairs(Cache.Cookies) do
+				if not State.CookieFarm then break end
+				if item.obj and item.obj.Parent and SafeTeleport(item.cf) then
+					InteractNear(item.obj)
+					State.Cookies += 1
 				end
-			else
-				for _, r in ipairs(Cache.Remotes) do
-					if not State.CookieFarm then break end
-					SafeFire(r)
-				end
-				task.wait(0.5)
+				task.wait(State.StepDelay)
 			end
+			task.wait(0.35)
 		else
 			task.wait(0.3)
 		end
 	end
 end)
 
+-- Цикл авто-прохода только по объектам Mistletoe
 task.spawn(function()
 	while ScreenGui.Parent do
 		if State.AutoWinMistletoe then
 			local targets = GetMistletoeTargets()
-			for _, t in ipairs(targets) do
-				if not State.AutoWinMistletoe then break end
-				if t.obj and t.obj.Parent and MoveTo(t.cf) then
-					Interact(t.obj)
-					State.Found += 1
+			if #targets > 0 then
+				for _, t in ipairs(targets) do
+					if not State.AutoWinMistletoe then break end
+					if t.obj and t.obj.Parent and SafeTeleport(t.cf) then
+						InteractNear(t.obj)
+						State.Found += 1
+					end
+					task.wait(State.StepDelay)
 				end
-				task.wait(State.StepDelay)
+			else
+				State.Status = "No Mistletoe targets nearby"
 			end
-			task.wait(0.25)
+			task.wait(0.35)
 		else
 			task.wait(0.3)
 		end
 	end
 end)
 
+-- Телепорт к порталу/зоне Mistletoe + триггер входа
 task.spawn(function()
 	while ScreenGui.Parent do
-		if State.AutoQueue and not State.AutoWinMistletoe then
-			RefreshCache(false)
+		if State.AutoQueue then
+			RefreshCache(true)
+			for _, portal in ipairs(Cache.MistletoePortals) do
+				if not State.AutoQueue then break end
+				if portal.obj and portal.obj.Parent and SafeTeleport(portal.cf) then
+					InteractNear(portal.obj)
+					task.wait(0.4)
+				end
+			end
 			for _, r in ipairs(Cache.Remotes) do
-				if HasAny(r.Name, { "queue", "join", "mistletoe", "minigame" }) then
+				if ContainsAny(r.Name, { "mistletoe", "minigame", "queue", "join" }) then
 					SafeFire(r, "Mistletoe")
 					SafeFire(r)
 				end
 			end
-			for _, trig in ipairs(Cache.QueueTriggers) do
-				if trig and trig.Parent then
-					local p = trig.Parent:IsA("BasePart") and trig.Parent or nil
-					if p then MoveTo(p.CFrame); task.wait(0.08) end
-					Interact(trig)
-				end
-			end
-			task.wait(3.0)
+			task.wait(2.0)
 		else
-			task.wait(0.6)
+			task.wait(0.5)
 		end
 	end
 end)
